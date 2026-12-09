@@ -198,8 +198,11 @@ function local_rollover_wizard_executerollover($mode = 1, $taskid = 0) {
     require_once($CFG->libdir . '/filelib.php');
 
     $setting = get_config('local_rollover_wizard');
-    $excludedactivitytypes = (empty(trim($setting->activities_notberolled)) ? [] : explode(',', $setting->activities_notberolled));
-    $excludedactivitytypes = array_map('trim', $excludedactivitytypes);
+    $excludedactivitytypes = [];
+    if (!empty($setting->activities_notberolled)) {
+        $excludedactivitytypes = array_map('trim', explode(',', $setting->activities_notberolled));
+        $excludedactivitytypes = array_values(array_filter($excludedactivitytypes));
+    }
     $rolloverqueues = [];
 
     if (!empty($taskid)) {
@@ -229,9 +232,9 @@ function local_rollover_wizard_executerollover($mode = 1, $taskid = 0) {
             );
         }
     }
-    $countquiz = 0;
     $enabled = get_config("local_rollover_wizard", "update_internal_link");
     foreach ($rolloverqueues as $rolloverqueue) {
+        $countquiz = 0;
         $rolloverqueue = $DB->get_record('local_rollover_wizard_log', ['id' => $rolloverqueue->id]);
         $params = [
             "id" => $rolloverqueue->sourcecourseid,
@@ -244,7 +247,6 @@ function local_rollover_wizard_executerollover($mode = 1, $taskid = 0) {
         $targetcourseid = $rolloverqueue->targetcourseid;
         $useridrollover = $rolloverqueue->userid;
         if (!empty($rolloverqueue->cmids)) {
-            $curexcludedactivitytypes = json_decode($rolloverqueue->excludedactivitytypes);
             if ($rolloverqueue->status != ROLLOVER_WIZARD_NOTSTARTED) {
                 continue;
             }
@@ -287,33 +289,61 @@ function local_rollover_wizard_executerollover($mode = 1, $taskid = 0) {
                     backup::MODE_IMPORT,
                     $useridrollover
                 );
-                $settings = $bc->get_plan()->get_settings();
+                $plan = $bc->get_plan();
 
-                // Exclude group.
-                $curexcludedactivitytypes = array_merge($curexcludedactivitytypes, ['group']);
-                foreach ($settings as $setting) {
-                    $settingname = $setting->get_name();
-                    mtrace("Setting Name : ".$settingname);
-                    $shouldinclude = true;
-                    if ($countquiz === 0) {
-                        if (strpos($settingname, 'questionbank') !== false) {
-                            $shouldinclude = false;
-                        }
-                        mtrace("Question Bank Disabled");
-                    }
+                // Apply the user's content selection to the backup plan.
+                // The plan is built in the controller constructor, but each task is
+                // built at execution time, so setting values here is enough.
+                // A null selectedsections means the record predates selection support,
+                // in which case the previous behaviour (import everything) is kept.
+                $selectedcmids = array_values(array_filter($cmids, 'is_numeric'));
+                $hasselection = ($rolloverqueue->selectedsections !== null);
+                $selectedsections = $hasselection ? (json_decode($rolloverqueue->selectedsections) ?: []) : null;
 
-                    foreach ($curexcludedactivitytypes as $excludedactivity) {
-                        $parts = explode('_', $settingname);
-                        $lastPart = end($parts);
-                        if ($lastPart === $excludedactivity) {
-                            $shouldinclude = false;
-                            break;
+                // Exclude every activity that was not selected, plus all blocked activity types.
+                $sql = "SELECT cm.id, m.name AS modname
+                          FROM {course_modules} cm
+                          JOIN {modules} m ON m.id = cm.module
+                         WHERE cm.course = :courseid
+                           AND cm.deletioninprogress = 0";
+                $courseactivities = $DB->get_records_sql($sql, ['courseid' => $sourcecourseid]);
+                foreach ($courseactivities as $activity) {
+                    $blocked = in_array($activity->modname, $excludedactivitytypes, true);
+                    $notselected = $hasselection && !in_array($activity->id, $selectedcmids);
+                    if ($blocked || $notselected) {
+                        $settingname = $activity->modname . '_' . $activity->id . '_included';
+                        if ($plan->setting_exists($settingname)) {
+                            $plan->get_setting($settingname)->set_value(0);
+                            mtrace("Disabled setting: " . $settingname);
                         }
                     }
-                    if (!$shouldinclude) {
-                        $setting->set_value(0);
-                        mtrace("Disabled setting: " . $settingname);
+                }
+
+                // Exclude every section that was not selected.
+                // Section settings are keyed by course_sections.id, not by section number.
+                if ($hasselection) {
+                    $sourcesections = $DB->get_records('course_sections', ['course' => $sourcecourseid]);
+                    foreach ($sourcesections as $sourcesection) {
+                        if (!in_array($sourcesection->section, $selectedsections)) {
+                            $settingname = 'section_' . $sourcesection->id . '_included';
+                            if ($plan->setting_exists($settingname)) {
+                                $plan->get_setting($settingname)->set_value(0);
+                                mtrace("Disabled setting: " . $settingname);
+                            }
+                        }
                     }
+                }
+
+                // Groups are never part of the wizard selection.
+                if ($plan->setting_exists('groups')) {
+                    $plan->get_setting('groups')->set_value(0);
+                    mtrace("Disabled setting: groups");
+                }
+
+                // Only import the question bank when a quiz is part of the selection.
+                if ($countquiz === 0 && $plan->setting_exists('questionbank')) {
+                    $plan->get_setting('questionbank')->set_value(0);
+                    mtrace("Disabled setting: questionbank");
                 }
                 // Run plan backup.
                 $bc->execute_plan();
